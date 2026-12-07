@@ -4,6 +4,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+# Global auto-approve flag (-y / --yes)
+AUTO_YES=false
+
 # --- Helpers ----------------------------------------------------------------
 
 die() {
@@ -12,6 +15,29 @@ die() {
 }
 info() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'Warning: %s\n' "$*" >&2; }
+
+# Prompt for confirmation; --yes overrides and auto-approves.
+# Without a TTY and without --yes, defaults safely to "no" (declines action).
+confirm_action() {
+  local prompt="$1" default="${2:-n}" reply
+  if [ "$AUTO_YES" = true ]; then
+    return 0
+  fi
+  if [ ! -t 0 ]; then
+    return 1
+  fi
+  if [ "$default" = "y" ]; then
+    printf '%s [Y/n]: ' "$prompt"
+  else
+    printf '%s [y/N]: ' "$prompt"
+  fi
+  read -r reply
+  [ -z "$reply" ] && reply="$default"
+  case "$reply" in
+  [Yy]*) return 0 ;;
+  *) return 1 ;;
+  esac
+}
 
 # Normalize shorthand environment names (dev -> development, prod -> production)
 normalize_env_name() {
@@ -154,20 +180,43 @@ sync_client_env_files() {
   fi
 }
 
+# Insert a compose overlay before nodewave / instance overrides so nodewave takes precedence
+compose_chain_add() {
+  local current="$1" file="$2"
+  awk -v f="$file" '
+    BEGIN { inserted = 0 }
+    {
+      if (!inserted && ($0 ~ /\.nodewave\.yml$/ || $0 == "docker-compose.instance.yml")) {
+        print f
+        inserted = 1
+      }
+      print
+    }
+    END {
+      if (!inserted) print f
+    }
+  ' <<<"$(printf '%s\n' "$current" | tr ':' '\n')" | paste -sd: -
+}
+
+compose_chain_remove() {
+  local current="$1" file="$2"
+  printf '%s\n' "$current" | tr ':' '\n' | grep -vxF "$file" | paste -sd: -
+}
+
 # --- Command: bootstrap -----------------------------------------------------
 
 cmd_bootstrap() {
   local DOMAIN=""
   local PROJECT_NAME=""
   local ENV_PROFILE=""
+  local ENV_EXPLICIT=false
   local PORT_OFFSET=0
   local SITE_URL_OVERRIDE=""
   local CADDY_MODE="auto" # auto | enabled | disabled
   local LOCAL_MODE=false
-  local NON_INTERACTIVE=false
   local FORCE=false
-  local AUTO_START=false
   local SKIP_AUTH_KEYS=false
+  local PROFILES_EXPLICIT=false
   local EXTRA_PROFILES=()
 
   while [ $# -gt 0 ]; do
@@ -175,10 +224,12 @@ cmd_bootstrap() {
     -e | --env)
       [ $# -ge 2 ] || die "$1 requires a value (e.g. development, production)."
       ENV_PROFILE=$(normalize_env_name "$2")
+      ENV_EXPLICIT=true
       shift 2
       ;;
     --env=*)
       ENV_PROFILE=$(normalize_env_name "${1#*=}")
+      ENV_EXPLICIT=true
       shift
       ;;
     -d | --domain)
@@ -221,22 +272,27 @@ cmd_bootstrap() {
       ;;
     --pg17)
       EXTRA_PROFILES+=("docker-compose.pg17.yml")
+      PROFILES_EXPLICIT=true
       shift
       ;;
     --s3)
       EXTRA_PROFILES+=("docker-compose.s3.yml")
+      PROFILES_EXPLICIT=true
       shift
       ;;
     --rustfs)
       EXTRA_PROFILES+=("docker-compose.rustfs.yml")
+      PROFILES_EXPLICIT=true
       shift
       ;;
     --kong)
       EXTRA_PROFILES+=("docker-compose.kong.yml")
+      PROFILES_EXPLICIT=true
       shift
       ;;
     --logs)
       EXTRA_PROFILES+=("docker-compose.logs.yml")
+      PROFILES_EXPLICIT=true
       shift
       ;;
     --no-caddy)
@@ -251,16 +307,12 @@ cmd_bootstrap() {
       SKIP_AUTH_KEYS=true
       shift
       ;;
-    --start)
-      AUTO_START=true
-      shift
-      ;;
     -f | --force)
       FORCE=true
       shift
       ;;
     -y | --yes)
-      NON_INTERACTIVE=true
+      AUTO_YES=true
       shift
       ;;
     -h | --help)
@@ -268,7 +320,7 @@ cmd_bootstrap() {
 Usage: ./nodewave/manage.sh bootstrap [OPTIONS]
 
 First-clone setup for a Nodewave Supabase instance:
-  1. Initializes .env (or .env.<env> with .env symlink) from upstream + Nodewave defaults
+  1. Initializes .env (or .env.<env> with .env symlink) from .env.example
   2. Generates JWT_SECRET, ANON_KEY, SERVICE_ROLE_KEY, DB & Dashboard passwords
   3. Generates ES256 asymmetric keypair (JWT_KEYS/JWT_JWKS) & opaque API keys
   4. Configures ports, Compose overlays, and per-instance container isolation
@@ -289,9 +341,8 @@ Options:
       --no-caddy                Disable bundled Caddy TLS proxy
       --with-caddy              Force-enable bundled Caddy TLS proxy
       --skip-auth-keys          Skip asymmetric ES256 & opaque API key generation
-      --start                   Start containers immediately after setup
   -f, --force                   Back up existing .env file and re-bootstrap
-  -y, --yes                     Non-interactive mode
+  -y, --yes                     Skip all interactive prompts and accept defaults
 EOF
       return 0
       ;;
@@ -312,16 +363,42 @@ EOF
   local POOLER_TX_PORT=$((6543 + PORT_OFFSET))
   [ "$GW_HTTPS_PORT" -le 65535 ] || die "--port-offset $PORT_OFFSET exceeds max TCP port 65535."
 
+  # Interactive environment profile prompt when not passed
+  if [ "$ENV_EXPLICIT" = false ]; then
+    if active_env_name >/dev/null 2>&1; then
+      ENV_PROFILE=$(active_env_name)
+    elif [ "$AUTO_YES" = false ] && [ -t 0 ]; then
+      info "Environment Profile"
+      printf '    [1] development (.env -> .env.development)\n'
+      printf '    [2] production  (.env -> .env.production)\n'
+      printf '    [3] standalone  (.env directly)\n'
+      printf '    Choice [1/2/3] or custom name [1]: '
+      local env_choice
+      read -r env_choice
+      case "$env_choice" in
+      "" | 1) ENV_PROFILE="development" ;;
+      2) ENV_PROFILE="production" ;;
+      3 | standalone) ENV_PROFILE="" ;;
+      *) ENV_PROFILE=$(normalize_env_name "$env_choice") ;;
+      esac
+    else
+      ENV_PROFILE="development"
+    fi
+  fi
+
   # Resolve domain
   if [ -z "$DOMAIN" ]; then
     if [ "$ENV_PROFILE" = "development" ] || [ "$ENV_PROFILE" = "local" ]; then
-      DOMAIN="localhost"
-      LOCAL_MODE=true
-      [ "$CADDY_MODE" = "auto" ] && CADDY_MODE="disabled"
-    elif [ "$NON_INTERACTIVE" = true ]; then
-      die "--domain or --local is required when using --yes."
+      if [ "$AUTO_YES" = false ] && [ -t 0 ]; then
+        printf "Enter domain [localhost]: "
+        read -r DOMAIN
+      fi
+      [ -z "$DOMAIN" ] && DOMAIN="localhost"
+    elif [ "$AUTO_YES" = true ]; then
+      die "--domain or --local is required when using --yes for non-development profiles."
     else
-      read -rp "Enter domain (leave blank or enter 'localhost' for local dev): " DOMAIN
+      printf "Enter domain (leave blank or enter 'localhost' for local dev): "
+      read -r DOMAIN
       [ -z "$DOMAIN" ] && DOMAIN="localhost"
     fi
   fi
@@ -333,22 +410,17 @@ EOF
     ;;
   esac
 
-  # If .env is already a symlink and --env wasn't passed, inherit its profile name
-  if [ -z "$ENV_PROFILE" ] && active_env_name >/dev/null 2>&1; then
-    ENV_PROFILE=$(active_env_name)
-  fi
-
   local TARGET_FILE=".env"
   [ -n "$ENV_PROFILE" ] && TARGET_FILE=".env.${ENV_PROFILE}"
 
   if [ -e "$TARGET_FILE" ] || [ -L "$TARGET_FILE" ]; then
-    if [ "$FORCE" = true ]; then
+    if [ "$FORCE" = true ] || confirm_action "${TARGET_FILE} already exists. Back it up and re-bootstrap?" "n"; then
       local bak="${TARGET_FILE}.backup.$(date -u +%Y%m%dT%H%M%SZ)"
       cp -L "$TARGET_FILE" "$bak" 2>/dev/null || true
       rm -f "$TARGET_FILE"
       warn "Existing ${TARGET_FILE} backed up to ${bak}"
     else
-      die "${TARGET_FILE} already exists. Pass --force to back it up and re-bootstrap, or run './nodewave/manage.sh use' to switch environments."
+      die "Aborted. Pass --force or --yes to back up and overwrite ${TARGET_FILE}."
     fi
   fi
 
@@ -357,6 +429,42 @@ EOF
     local legacy_bak=".env.backup.$(date -u +%Y%m%dT%H%M%SZ)"
     mv .env "$legacy_bak"
     warn "Moved existing standalone .env to ${legacy_bak} before symlinking .env -> ${TARGET_FILE}"
+  fi
+
+  # Interactive overlay selection when not explicitly passed via CLI flags
+  if [ "$PROFILES_EXPLICIT" = false ] && [ "$AUTO_YES" = false ] && [ -t 0 ]; then
+    local avail_overlays=()
+    local ov
+    for ov in docker-compose.*.yml; do
+      [ -f "$ov" ] || continue
+      case "$ov" in
+      docker-compose.nodewave.yml | docker-compose.*.nodewave.yml | docker-compose.caddy.yml | docker-compose.instance.yml)
+        continue
+        ;;
+      esac
+      avail_overlays+=("$ov")
+    done
+
+    if [ "${#avail_overlays[@]}" -gt 0 ]; then
+      info "Optional Compose Overlays"
+      for i in "${!avail_overlays[@]}"; do
+        printf '    [%2d] %s\n' $((i + 1)) "${avail_overlays[$i]}"
+      done
+      printf '    Select overlays to enable (comma-separated numbers, or Enter for none): '
+      local ov_sel
+      read -r ov_sel
+      if [ -n "$ov_sel" ]; then
+        local IFS=','
+        for tok in $ov_sel; do
+          tok=$(printf '%s' "$tok" | tr -d ' ')
+          if [[ "$tok" =~ ^[0-9]+$ ]] && [ "$tok" -ge 1 ] && [ "$tok" -le "${#avail_overlays[@]}" ]; then
+            EXTRA_PROFILES+=("${avail_overlays[$((tok - 1))]}")
+          else
+            warn "Ignoring invalid overlay selection '${tok}'"
+          fi
+        done
+      fi
+    fi
   fi
 
   # Resolve Caddy mode
@@ -396,9 +504,8 @@ EOF
     done
   fi
 
-  info "Initializing ${TARGET_FILE} from upstream and Nodewave defaults"
+  info "Initializing ${TARGET_FILE} from .env.example"
   cp .env.example "$TARGET_FILE"
-  [ -f .env.nodewave.example ] && cat .env.nodewave.example >>"$TARGET_FILE"
   chmod 600 "$TARGET_FILE"
 
   if [ -n "$ENV_PROFILE" ]; then
@@ -427,13 +534,12 @@ EOF
   if [ "$SKIP_AUTH_KEYS" = false ]; then
     info "Generating asymmetric ES256 JWKS & opaque API keys (utils/add-new-auth-keys.sh)"
     run_upstream_env_mutator sh ./utils/add-new-auth-keys.sh --update-env >/dev/null
-    # Keep upstream docker-compose.yml clean; docker-compose.nodewave.yml already maps JWT_KEYS/JWT_JWKS
     if git ls-files --error-unmatch docker-compose.yml >/dev/null 2>&1; then
       git checkout -- docker-compose.yml 2>/dev/null || true
     fi
   fi
 
-  # Assemble COMPOSE_FILE chain
+  # Assemble COMPOSE_FILE chain (all optional overlays precede *.nodewave.yml)
   local COMPOSE_CHAIN="docker-compose.yml"
   for extra in "${EXTRA_PROFILES[@]}"; do
     [ -f "$extra" ] || die "Requested compose file '$extra' not found."
@@ -510,16 +616,10 @@ EOF
 
   cmd_env --format all
 
-  if [ "$AUTO_START" = true ]; then
-    info "Starting Supabase stack"
+  if confirm_action "Start Supabase containers now?" "n"; then
     sh run.sh start
-  elif [ "$NON_INTERACTIVE" = false ] && [ -t 0 ]; then
-    printf "\nStart Supabase containers now? (Y/n) "
-    read -r REPLY
-    case "$REPLY" in
-    [Nn]*) echo "Skipped start. Run './nodewave/manage.sh start' when ready." ;;
-    *) sh run.sh start ;;
-    esac
+  else
+    echo "Skipped start. Run './nodewave/manage.sh start' when ready."
   fi
 }
 
@@ -527,21 +627,20 @@ EOF
 
 cmd_use() {
   local TARGET_RAW=""
-  local RESTART_AFTER=false
   local CREATE_IF_MISSING=false
 
   while [ $# -gt 0 ]; do
     case "$1" in
-    --restart | --up)
-      RESTART_AFTER=true
-      shift
-      ;;
     --create)
       CREATE_IF_MISSING=true
       shift
       ;;
     -l | --list)
       TARGET_RAW="--list"
+      shift
+      ;;
+    -y | --yes)
+      AUTO_YES=true
       shift
       ;;
     -h | --help)
@@ -554,7 +653,7 @@ Switch the active .env symlink to a target environment file (e.g. .env.developme
 Options:
   -l, --list       List available .env.* profiles and show the active symlink target
       --create     Initialize .env.<name> from the current .env if it does not exist yet
-      --restart    Restart Supabase containers immediately after switching .env
+  -y, --yes        Skip confirmation prompts and auto-approve actions
 EOF
       return 0
       ;;
@@ -570,14 +669,13 @@ EOF
 
   ensure_git_excludes
 
-  # Discover available .env.<profile> files (excluding backups, templates & .env.clients*)
   local PROFILES=()
   local f base name
   for f in .env.*; do
     [ -f "$f" ] || continue
     base=$(basename "$f")
     case "$base" in
-    .env.example | .env.nodewave.example | .env.old | .env.clients | .env.clients.* | *.bak | *.backup.* | *.tmp.*)
+    .env.example | .env.nodewave | .env.nodewave.* | .env.old | .env.clients | .env.clients.* | *.bak | *.backup.* | *.tmp.*)
       continue
       ;;
     esac
@@ -623,27 +721,16 @@ EOF
   ENV_NAME=$(normalize_env_name "$TARGET_RAW")
   TARGET_FILE=".env.${ENV_NAME}"
 
-  # If .env is currently a standalone regular file, offer to adopt it into .env.<name>
   if [ -f .env ] && [ ! -L .env ]; then
     if [ ! -e "$TARGET_FILE" ]; then
-      if [ -t 0 ]; then
-        printf "Current .env is a standalone file. Move it to %s and symlink .env -> %s? [Y/n]: " "$TARGET_FILE" "$TARGET_FILE"
-        read -r ADOPT_REPLY
-        case "$ADOPT_REPLY" in
-        [Nn]*)
-          local bak=".env.backup.$(date -u +%Y%m%dT%H%M%SZ)"
-          mv .env "$bak"
-          warn "Backed up standalone .env to ${bak}"
-          ;;
-        *)
-          mv .env "$TARGET_FILE"
-          chmod 600 "$TARGET_FILE"
-          info "Migrated standalone .env -> ${TARGET_FILE}"
-          ;;
-        esac
-      else
+      if confirm_action "Current .env is a standalone file. Move it to ${TARGET_FILE} and symlink .env -> ${TARGET_FILE}?" "y"; then
         mv .env "$TARGET_FILE"
         chmod 600 "$TARGET_FILE"
+        info "Migrated standalone .env -> ${TARGET_FILE}"
+      else
+        local bak=".env.backup.$(date -u +%Y%m%dT%H%M%SZ)"
+        mv .env "$bak"
+        warn "Backed up standalone .env to ${bak}"
       fi
     else
       local bak=".env.backup.$(date -u +%Y%m%dT%H%M%SZ)"
@@ -652,13 +739,12 @@ EOF
     fi
   fi
 
-  # Handle missing target profile
   if [ ! -f "$TARGET_FILE" ]; then
     if [ "$CREATE_IF_MISSING" = true ] && [ -f .env ]; then
       cp -L .env "$TARGET_FILE"
       chmod 600 "$TARGET_FILE"
       info "Cloned active environment into ${TARGET_FILE}"
-    elif [ -t 0 ]; then
+    elif [ "$AUTO_YES" = false ] && [ -t 0 ]; then
       warn "${TARGET_FILE} does not exist yet."
       printf "Create %s by: [1] Cloning current .env, [2] Running fresh bootstrap, or [3] Cancel? [1/2/3]: " "$TARGET_FILE"
       read -r CREATE_CHOICE
@@ -690,18 +776,17 @@ EOF
   info "Switched active environment: .env -> ${TARGET_FILE} (${PUB_URL:-no URL set})"
   echo "    Refreshed .env.clients and .env.clients.${ENV_NAME}"
 
-  if [ "$RESTART_AFTER" = true ]; then
-    info "Restarting Supabase stack with ${TARGET_FILE}"
+  if confirm_action "Restart Supabase containers now to apply ${TARGET_FILE}?" "n"; then
     sh run.sh start
   else
-    echo "    Run './nodewave/manage.sh start' (or your parent compose stack) to apply changes to containers."
+    echo "    Run './nodewave/manage.sh start' to apply changes to containers."
   fi
 }
 
 # --- Command: env -----------------------------------------------------------
 
 cmd_env() {
-  local FORMAT="all"
+  local FORMAT=""
   local ENV_SELECT=""
 
   while [ $# -gt 0 ]; do
@@ -724,6 +809,10 @@ cmd_env() {
       ENV_SELECT=$(normalize_env_name "${1#*=}")
       shift
       ;;
+    -y | --yes)
+      AUTO_YES=true
+      shift
+      ;;
     -h | --help)
       cat <<'EOF'
 Usage: ./nodewave/manage.sh env [--format all|nextjs|nuxt|vite|backend|json] [--env <name>]
@@ -738,6 +827,32 @@ EOF
       ;;
     esac
   done
+
+  if [ -z "$FORMAT" ]; then
+    if [ "$AUTO_YES" = false ] && [ -t 0 ]; then
+      info "Select Client Env Format"
+      printf '    [1] all     (Full grouped block)\n'
+      printf '    [2] nextjs  (NEXT_PUBLIC_* & DB URLs)\n'
+      printf '    [3] nuxt    (SUPABASE_* & DB URLs)\n'
+      printf '    [4] vite    (VITE_SUPABASE_*)\n'
+      printf '    [5] backend (Server, DB & S3 keys)\n'
+      printf '    [6] json    (Structured JSON)\n'
+      printf '    Choice [1-6] [1]: '
+      local fmt_sel
+      read -r fmt_sel
+      case "$fmt_sel" in
+      "" | 1 | all) FORMAT="all" ;;
+      2 | nextjs) FORMAT="nextjs" ;;
+      3 | nuxt) FORMAT="nuxt" ;;
+      4 | vite) FORMAT="vite" ;;
+      5 | backend) FORMAT="backend" ;;
+      6 | json) FORMAT="json" ;;
+      *) FORMAT="$fmt_sel" ;;
+      esac
+    else
+      FORMAT="all"
+    fi
+  fi
 
   local SOURCE_ENV=".env"
   if [ -n "$ENV_SELECT" ]; then
@@ -925,36 +1040,74 @@ EOF
 
 cmd_rotate_keys() {
   require_env
-  local MODE="${1:---api}"
-  case "$MODE" in
-  --api)
-    info "Rotating opaque API keys (SUPABASE_PUBLISHABLE_KEY & SUPABASE_SECRET_KEY)"
-    run_upstream_env_mutator sh ./utils/rotate-new-api-keys.sh --update-env
-    ;;
-  --auth)
-    info "Rotating asymmetric ES256 JWKS & opaque API keys"
-    run_upstream_env_mutator sh ./utils/add-new-auth-keys.sh --update-env
-    git checkout -- docker-compose.yml 2>/dev/null || true
-    ;;
-  --db)
-    info "Rotating Postgres role passwords"
-    run_upstream_env_mutator sh ./utils/db-passwd.sh
-    ;;
-  --all)
-    info "Rotating asymmetric auth keys, opaque API keys, and DB passwords"
-    run_upstream_env_mutator sh ./utils/add-new-auth-keys.sh --update-env
-    git checkout -- docker-compose.yml 2>/dev/null || true
-    run_upstream_env_mutator sh ./utils/db-passwd.sh
-    ;;
-  -h | --help)
-    cat <<'EOF'
-Usage: ./nodewave/manage.sh rotate-keys [--api | --auth | --db | --all]
-  --api   Rotate SUPABASE_PUBLISHABLE_KEY & SUPABASE_SECRET_KEY (default)
+  local MODE=""
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    -y | --yes)
+      AUTO_YES=true
+      shift
+      ;;
+    -h | --help)
+      cat <<'EOF'
+Usage: ./nodewave/manage.sh rotate-keys [--api | --auth | --db | --all] [-y|--yes]
+  --api   Rotate SUPABASE_PUBLISHABLE_KEY & SUPABASE_SECRET_KEY
   --auth  Regenerate ES256 JWT_KEYS/JWT_JWKS & opaque API keys
   --db    Rotate internal Postgres role passwords & update active .env
   --all   Rotate auth keys, API keys, and DB passwords
 EOF
-    return 0
+      return 0
+      ;;
+    *)
+      MODE="$1"
+      shift
+      ;;
+    esac
+  done
+
+  if [ -z "$MODE" ]; then
+    if [ "$AUTO_YES" = false ] && [ -t 0 ]; then
+      info "Select Keys to Rotate"
+      printf '    [1] --api   Rotate opaque API keys (SUPABASE_PUBLISHABLE_KEY & SUPABASE_SECRET_KEY)\n'
+      printf '    [2] --auth  Regenerate ES256 JWT_KEYS/JWT_JWKS & opaque API keys\n'
+      printf '    [3] --db    Rotate internal Postgres role passwords\n'
+      printf '    [4] --all   Rotate auth keys, API keys, and DB passwords\n'
+      printf '    Choice [1-4] [1]: '
+      local rot_sel
+      read -r rot_sel
+      case "$rot_sel" in
+      "" | 1 | api | --api) MODE="--api" ;;
+      2 | auth | --auth) MODE="--auth" ;;
+      3 | db | --db) MODE="--db" ;;
+      4 | all | --all) MODE="--all" ;;
+      *) MODE="$rot_sel" ;;
+      esac
+    else
+      MODE="--api"
+    fi
+  fi
+
+  confirm_action "Proceed with key rotation (${MODE}) on active .env?" "n" || die "Key rotation cancelled."
+
+  case "$MODE" in
+  --api | api)
+    info "Rotating opaque API keys (SUPABASE_PUBLISHABLE_KEY & SUPABASE_SECRET_KEY)"
+    run_upstream_env_mutator sh ./utils/rotate-new-api-keys.sh --update-env
+    ;;
+  --auth | auth)
+    info "Rotating asymmetric ES256 JWKS & opaque API keys"
+    run_upstream_env_mutator sh ./utils/add-new-auth-keys.sh --update-env
+    git checkout -- docker-compose.yml 2>/dev/null || true
+    ;;
+  --db | db)
+    info "Rotating Postgres role passwords"
+    run_upstream_env_mutator sh ./utils/db-passwd.sh
+    ;;
+  --all | all)
+    info "Rotating asymmetric auth keys, opaque API keys, and DB passwords"
+    run_upstream_env_mutator sh ./utils/add-new-auth-keys.sh --update-env
+    git checkout -- docker-compose.yml 2>/dev/null || true
+    run_upstream_env_mutator sh ./utils/db-passwd.sh
     ;;
   *)
     die "Unknown option '$MODE' for rotate-keys."
@@ -962,49 +1115,217 @@ EOF
   esac
 
   sync_client_env_files
-  echo "Updated .env.clients. Run './nodewave/manage.sh restart' to apply changes to containers."
+  echo "Updated .env.clients."
+  if confirm_action "Restart Supabase containers now to apply rotated keys?" "n"; then
+    sh run.sh restart
+  else
+    echo "Run './nodewave/manage.sh restart' to apply changes to containers."
+  fi
 }
 
 # --- Command: profile -------------------------------------------------------
 
-cmd_profile() {
-  require_env
-  local ACTION="${1:-list}"
-  local NAME="${2:-}"
+resolve_overlay_filename() {
+  local raw="$1"
+  [[ "$raw" == docker-compose.* ]] || raw="docker-compose.${raw}.yml"
+  printf '%s\n' "$raw"
+}
+
+print_profile_status() {
+  local current="$1"
+  echo "Active COMPOSE_FILE chain (top -> bottom precedence):"
+  printf '%s\n' "$current" | tr ':' '\n' | nl -w2 -s'. '
+  echo ""
+  echo "Available compose overlays in repo:"
+  local ov active_mark
+  for ov in docker-compose.*.yml; do
+    [ -f "$ov" ] || continue
+    case ":$current:" in
+    *":$ov:"*) active_mark=" [enabled]" ;;
+    *) active_mark="" ;;
+    esac
+    printf '  - %s%s\n' "$ov" "$active_mark"
+  done
+}
+
+cmd_profile_interactive() {
   local CURRENT
   CURRENT=$(env_get "COMPOSE_FILE")
   [ -z "$CURRENT" ] && CURRENT="docker-compose.yml"
 
-  case "$ACTION" in
-  list)
-    echo "Active COMPOSE_FILE chain:"
-    printf '%s\n' "$CURRENT" | tr ':' '\n' | nl -w2 -s'. '
+  local OVERLAYS=()
+  local ov
+  for ov in docker-compose.*.yml; do
+    [ -f "$ov" ] || continue
+    OVERLAYS+=("$ov")
+  done
+
+  [ "${#OVERLAYS[@]}" -gt 0 ] || die "No docker-compose.*.yml overlay files found in repository."
+
+  while true; do
+    CURRENT=$(env_get "COMPOSE_FILE")
+    [ -z "$CURRENT" ] && CURRENT="docker-compose.yml"
+
+    info "Compose Overlays Manager"
+    echo "Active chain: ${CURRENT}"
     echo ""
-    echo "Available compose overlays in repo:"
-    ls -1 docker-compose.*.yml 2>/dev/null | sed 's/^/  - /'
+    for i in "${!OVERLAYS[@]}"; do
+      local f="${OVERLAYS[$i]}"
+      local state="[ ]"
+      case ":$CURRENT:" in
+      *":$f:"*) state="[x]" ;;
+      esac
+      printf '    [%2d] %s %s\n' $((i + 1)) "$state" "$f"
+    done
+    echo ""
+    echo "    Enter number(s) to toggle (e.g. '11' or '2,11'), 'done' to finish, or 'q' to quit:"
+    printf '    Selection: '
+    local sel
+    read -r sel
+
+    case "$sel" in
+    "" | done | DONE | q | Q | exit | quit)
+      break
+      ;;
+    *)
+      local changed=false
+      local IFS=','
+      for tok in $sel; do
+        tok=$(printf '%s' "$tok" | tr -d ' ')
+        if [[ "$tok" =~ ^[0-9]+$ ]] && [ "$tok" -ge 1 ] && [ "$tok" -le "${#OVERLAYS[@]}" ]; then
+          local chosen="${OVERLAYS[$((tok - 1))]}"
+          case ":$CURRENT:" in
+          *":$chosen:"*)
+            CURRENT=$(compose_chain_remove "$CURRENT" "$chosen")
+            echo "    Disabled '${chosen}'"
+            changed=true
+            ;;
+          *)
+            CURRENT=$(compose_chain_add "$CURRENT" "$chosen")
+            echo "    Enabled '${chosen}'"
+            changed=true
+            ;;
+          esac
+        else
+          warn "Invalid selection '${tok}'"
+        fi
+      done
+      if [ "$changed" = true ]; then
+        env_set "COMPOSE_FILE" "$CURRENT"
+      fi
+      ;;
+    esac
+  done
+
+  echo ""
+  echo "Final COMPOSE_FILE chain: $(env_get "COMPOSE_FILE")"
+  if confirm_action "Apply Compose changes now ('./nodewave/manage.sh start')?" "n"; then
+    sh run.sh start
+  else
+    echo "Run './nodewave/manage.sh start' when ready to apply."
+  fi
+}
+
+cmd_profile() {
+  require_env
+  local ACTION=""
+  local NAME=""
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    -y | --yes)
+      AUTO_YES=true
+      shift
+      ;;
+    -h | --help | help)
+      cat <<'EOF'
+Usage: ./nodewave/manage.sh profile [list | add <name> | remove <name>] [-y|--yes]
+
+Run with no arguments to open the interactive Compose overlay manager.
+Overlays are automatically ordered before *.nodewave.yml so Nodewave overrides
+always take precedence.
+EOF
+      return 0
+      ;;
+    *)
+      if [ -z "$ACTION" ]; then
+        ACTION="$1"
+      elif [ -z "$NAME" ]; then
+        NAME="$1"
+      else
+        die "Unexpected argument '$1' for profile."
+      fi
+      shift
+      ;;
+    esac
+  done
+
+  local CURRENT
+  CURRENT=$(env_get "COMPOSE_FILE")
+  [ -z "$CURRENT" ] && CURRENT="docker-compose.yml"
+
+  if [ -z "$ACTION" ]; then
+    if [ "$AUTO_YES" = false ] && [ -t 0 ]; then
+      cmd_profile_interactive
+      return 0
+    else
+      ACTION="list"
+    fi
+  fi
+
+  case "$ACTION" in
+  list | ls | status)
+    print_profile_status "$CURRENT"
     ;;
-  add)
-    [ -n "$NAME" ] || die "Specify an overlay name or filename (e.g. pg17, rustfs, s3, kong, logs)."
-    local FILE="$NAME"
-    [[ "$FILE" == docker-compose.* ]] || FILE="docker-compose.${NAME}.yml"
+  add | enable)
+    if [ -z "$NAME" ]; then
+      [ "$AUTO_YES" = false ] && [ -t 0 ] || die "Specify an overlay name or filename (e.g. pg17, rustfs, s3, kong, logs)."
+      cmd_profile_interactive
+      return 0
+    fi
+    local FILE
+    FILE=$(resolve_overlay_filename "$NAME")
     [ -f "$FILE" ] || die "Overlay file '$FILE' does not exist."
     case ":$CURRENT:" in
     *":$FILE:"*) echo "'$FILE' is already enabled." ;;
     *)
-      env_set "COMPOSE_FILE" "${CURRENT}:${FILE}"
-      echo "Enabled '$FILE'. Run './nodewave/manage.sh start' to apply."
+      local UPDATED
+      UPDATED=$(compose_chain_add "$CURRENT" "$FILE")
+      env_set "COMPOSE_FILE" "$UPDATED"
+      echo "Enabled '$FILE' (${UPDATED})."
+      if confirm_action "Apply Compose changes now ('./nodewave/manage.sh start')?" "n"; then
+        sh run.sh start
+      else
+        echo "Run './nodewave/manage.sh start' when ready to apply."
+      fi
       ;;
     esac
     ;;
-  remove | rm)
-    [ -n "$NAME" ] || die "Specify an overlay name or filename to remove."
-    local FILE="$NAME"
-    [[ "$FILE" == docker-compose.* ]] || FILE="docker-compose.${NAME}.yml"
+  remove | rm | del | delete | disable | renove)
+    if [ -z "$NAME" ]; then
+      [ "$AUTO_YES" = false ] && [ -t 0 ] || die "Specify an overlay name or filename to remove."
+      cmd_profile_interactive
+      return 0
+    fi
+    local FILE
+    FILE=$(resolve_overlay_filename "$NAME")
     [ "$FILE" != "docker-compose.yml" ] || die "Cannot remove base docker-compose.yml."
-    local UPDATED
-    UPDATED=$(printf '%s\n' "$CURRENT" | tr ':' '\n' | grep -vxF "$FILE" | paste -sd: -)
-    env_set "COMPOSE_FILE" "$UPDATED"
-    echo "Removed '$FILE'. Run './nodewave/manage.sh start' to apply."
+    case ":$CURRENT:" in
+    *":$FILE:"*)
+      local UPDATED
+      UPDATED=$(compose_chain_remove "$CURRENT" "$FILE")
+      env_set "COMPOSE_FILE" "$UPDATED"
+      echo "Removed '$FILE' (${UPDATED})."
+      if confirm_action "Apply Compose changes now ('./nodewave/manage.sh start')?" "n"; then
+        sh run.sh start
+      else
+        echo "Run './nodewave/manage.sh start' when ready to apply."
+      fi
+      ;;
+    *)
+      echo "'$FILE' is not currently enabled in COMPOSE_FILE."
+      ;;
+    esac
     ;;
   *)
     die "Usage: ./nodewave/manage.sh profile [list | add <name> | remove <name>]"
@@ -1012,13 +1333,51 @@ cmd_profile() {
   esac
 }
 
+# --- Command: logs (Interactive Service Picker when no args) ----------------
+
+cmd_logs() {
+  require_env
+  if [ $# -gt 0 ] || [ "$AUTO_YES" = true ] || [ ! -t 0 ]; then
+    docker compose logs -f --tail=100 "$@"
+    return 0
+  fi
+
+  local SERVICES=()
+  while IFS= read -r svc; do
+    [ -n "$svc" ] && SERVICES+=("$svc")
+  done < <(docker compose config --services 2>/dev/null || true)
+
+  if [ "${#SERVICES[@]}" -eq 0 ]; then
+    docker compose logs -f --tail=100
+    return 0
+  fi
+
+  info "Select Service Logs to Follow"
+  printf '    [ 0] All services\n'
+  for i in "${!SERVICES[@]}"; do
+    printf '    [%2d] %s\n' $((i + 1)) "${SERVICES[$i]}"
+  done
+  printf '    Choice [0]: '
+  local sel
+  read -r sel
+  if [ -z "$sel" ] || [ "$sel" = "0" ]; then
+    docker compose logs -f --tail=100
+  elif [[ "$sel" =~ ^[0-9]+$ ]] && [ "$sel" -ge 1 ] && [ "$sel" -le "${#SERVICES[@]}" ]; then
+    docker compose logs -f --tail=100 "${SERVICES[$((sel - 1))]}"
+  else
+    docker compose logs -f --tail=100 "$sel"
+  fi
+}
+
 # --- Command: upgrade -------------------------------------------------------
 
 cmd_upgrade() {
+  local extra_args=()
+  [ "$AUTO_YES" = true ] && extra_args+=("--yes")
   if [ -x "${REPO_ROOT}/nodewave/upgrade.sh" ]; then
-    exec "${REPO_ROOT}/nodewave/upgrade.sh" "$@"
+    exec "${REPO_ROOT}/nodewave/upgrade.sh" "${extra_args[@]}" "$@"
   elif [ -f "${REPO_ROOT}/nodewave/upgrade.sh" ]; then
-    exec bash "${REPO_ROOT}/nodewave/upgrade.sh" "$@"
+    exec bash "${REPO_ROOT}/nodewave/upgrade.sh" "${extra_args[@]}" "$@"
   else
     die "nodewave/upgrade.sh not found."
   fi
@@ -1081,86 +1440,175 @@ cmd_doctor() {
   [ "$ISSUES" -eq 0 ] && echo "All checks passed." || warn "Completed with $ISSUES warning(s)."
 }
 
+# --- Interactive Main Menu --------------------------------------------------
+
+interactive_menu() {
+  while true; do
+    local active_label="missing (.env not found)"
+    if [ -L .env ]; then
+      active_label=".env -> $(readlink .env)"
+    elif [ -f .env ]; then
+      active_label=".env (standalone)"
+    fi
+
+    info "Nodewave Supabase Management Menu"
+    echo "    Active Env: ${active_label}"
+    echo ""
+    echo "    [ 1] bootstrap      First-clone environment & key setup"
+    echo "    [ 2] use            Switch active .env profile"
+    echo "    [ 3] profile        Toggle Compose overlays (rustfs, pg17, caddy, etc.)"
+    echo "    [ 4] env            View / export client credentials"
+    echo "    [ 5] rotate-keys    Rotate API, ES256 auth, or DB passwords"
+    echo "    [ 6] start          Start Supabase containers"
+    echo "    [ 7] stop           Stop Supabase containers"
+    echo "    [ 8] restart        Restart Supabase containers"
+    echo "    [ 9] status         Show container health & ports"
+    echo "    [10] logs           Follow container logs"
+    echo "    [11] backup         Create database & Vault key backup"
+    echo "    [12] upgrade        Upgrade Supabase version"
+    echo "    [13] doctor         Run configuration & health diagnostics"
+    echo "    [ 0] exit"
+    echo ""
+    printf "    Select action [0-13]: "
+    local choice
+    read -r choice
+    case "$choice" in
+    0 | q | Q | exit | quit) return 0 ;;
+    1 | bootstrap) cmd_bootstrap ;;
+    2 | use) cmd_use ;;
+    3 | profile) cmd_profile ;;
+    4 | env) cmd_env ;;
+    5 | rotate-keys) cmd_rotate_keys ;;
+    6 | start)
+      require_env
+      confirm_action "Start Supabase containers?" "n" && sh run.sh start || echo "Cancelled."
+      ;;
+    7 | stop)
+      require_env
+      confirm_action "Stop Supabase containers?" "n" && sh run.sh stop || echo "Cancelled."
+      ;;
+    8 | restart)
+      require_env
+      confirm_action "Restart Supabase containers?" "n" && sh run.sh restart || echo "Cancelled."
+      ;;
+    9 | status) require_env && sh run.sh status ;;
+    10 | logs) cmd_logs ;;
+    11 | backup) ./nodewave/backup.sh ;;
+    12 | upgrade) cmd_upgrade ;;
+    13 | doctor) cmd_doctor ;;
+    *) warn "Invalid selection '${choice}'." ;;
+    esac
+  done
+}
+
 # --- Main Dispatcher --------------------------------------------------------
 
 usage() {
   cat <<'EOF'
 Nodewave Supabase Management Overlay
 
-Usage: ./nodewave/manage.sh <command> [options]
+Usage: ./nodewave/manage.sh [command] [options] [-y|--yes]
+Run with no arguments to open the interactive management menu.
+
+Global Options:
+  -y, --yes               Skip confirmation prompts and auto-approve actions
 
 Setup & Environment Management:
-  bootstrap [opts]        First-clone setup (supports --env development|production symlink setup)
+  bootstrap [opts]        First-clone setup (initializes clean .env from .env.example)
   use [env] [opts]        Switch active .env symlink (development, production, staging, etc.)
   env [--format <fmt>]    Print client env vars (all|nextjs|nuxt|vite|backend|json) [--env <name>]
   rotate-keys [mode]      Rotate API keys (--api), ES256 auth keys (--auth), or DB password (--db)
 
 Lifecycle & Operations:
-  start                   Start all Supabase services (via run.sh)
-  stop                    Stop all Supabase services
-  restart                 Restart all Supabase services
+  start                   Start all Supabase services (asks confirmation unless --yes)
+  stop                    Stop all Supabase services (asks confirmation unless --yes)
+  restart                 Restart all Supabase services (asks confirmation unless --yes)
   status                  Show service health and ports
-  logs [service]          Follow container logs (all services or specific service)
-  pull                    Pull container images for active COMPOSE_FILE
+  logs [service]          Follow container logs (interactive service picker if omitted)
+  pull                    Pull container images for active COMPOSE_FILE (asks unless --yes)
   backup [opts]           Create atomic pg_dumpall + Vault key backup in backups/
   upgrade [ver] [opts]    Interactive version upgrader (standalone & submodule aware)
 
 Overlays & Maintenance:
-  profile [list|add|rm]   Manage Compose overlays (pg17, rustfs, s3, kong, logs, etc.)
+  profile [list|add|rm]   Manage Compose overlays (interactive toggle menu if no args)
   reassign-owner          Reassign public schema objects from supabase_admin to postgres
   upgrade-pg17            Run Postgres 15 -> 17 major version upgrade
   doctor                  Verify active .env symlink, keys, ports, and container health
-  reset                   Stop services and wipe local volumes (destructive)
+  reset                   Stop services and wipe local volumes (destructive, asks unless --yes)
 EOF
 }
 
-CMD="${1:-help}"
-[ $# -gt 0 ] && shift
+# Parse global -y / --yes anywhere on the command line while preserving positional args
+FILTERED_ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+  -y | --yes) AUTO_YES=true ;;
+  *) FILTERED_ARGS+=("$arg") ;;
+  esac
+done
+set -- "${FILTERED_ARGS[@]}"
+
+if [ $# -eq 0 ]; then
+  if [ "$AUTO_YES" = false ] && [ -t 0 ]; then
+    interactive_menu
+    exit 0
+  else
+    usage
+    exit 0
+  fi
+fi
+
+CMD="$1"
+shift
 
 case "$CMD" in
 bootstrap | init) cmd_bootstrap "$@" ;;
 use | switch | switch-env) cmd_use "$@" ;;
-envs) cmd_use --list ;;
+envs) cmd_use --list "$@" ;;
 env | keys | print-env) cmd_env "$@" ;;
 rotate-keys) cmd_rotate_keys "$@" ;;
-profile) cmd_profile "$@" ;;
+profile | profiles) cmd_profile "$@" ;;
 upgrade) cmd_upgrade "$@" ;;
 doctor) cmd_doctor "$@" ;;
 start | up)
   require_env
+  confirm_action "Start Supabase containers?" "n" || die "Start cancelled. Pass --yes to skip confirmation."
   sh run.sh start "$@"
   ;;
 stop | down)
   require_env
+  confirm_action "Stop Supabase containers?" "n" || die "Stop cancelled. Pass --yes to skip confirmation."
   sh run.sh stop "$@"
   ;;
 restart)
   require_env
+  confirm_action "Restart Supabase containers?" "n" || die "Restart cancelled. Pass --yes to skip confirmation."
   sh run.sh restart "$@"
   ;;
 status | ps)
   require_env
   sh run.sh status "$@"
   ;;
-logs)
-  require_env
-  docker compose logs -f --tail=100 "$@"
-  ;;
+logs) cmd_logs "$@" ;;
 pull)
   require_env
+  confirm_action "Pull container images for active COMPOSE_FILE?" "n" || die "Pull cancelled. Pass --yes to skip confirmation."
   sh run.sh pull "$@"
   ;;
 backup) ./nodewave/backup.sh "$@" ;;
 reassign-owner)
   require_env
+  confirm_action "Reassign public schema objects from supabase_admin to postgres?" "n" || die "Cancelled. Pass --yes to skip confirmation."
   sh ./utils/reassign-owner.sh "$@"
   ;;
 upgrade-pg17)
   require_env
+  confirm_action "Run Postgres 15 -> 17 major version upgrade?" "n" || die "Cancelled. Pass --yes to skip confirmation."
   sudo bash ./utils/upgrade-pg17.sh "$@"
   ;;
 reset)
   require_env
+  confirm_action "DESTRUCTIVE: Stop services and wipe all local volumes/data?" "n" || die "Reset cancelled. Pass --yes to skip confirmation."
   sh reset.sh "$@"
   ;;
 -h | --help | help) usage ;;

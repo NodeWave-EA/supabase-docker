@@ -1,39 +1,44 @@
-x-nodewave-logging: &nodewave-logging
+x-nodewave-base: &nodewave-base
   logging:
     driver: json-file
     options:
       max-size: "25m"
       max-file: "5"
+  env_file:
+    - path: ./.env
+      required: true
+    - path: ./.env.nodewave
+      required: false
 
 services:
   api-gw:
-    <<: *nodewave-logging
+    <<: *nodewave-base
 
   studio:
-    <<: *nodewave-logging
+    <<: *nodewave-base
 
   auth:
-    <<: *nodewave-logging
+    <<: *nodewave-base
     environment:
       GOTRUE_JWT_KEYS: ${JWT_KEYS:-[]}
 
   rest:
-    <<: *nodewave-logging
+    <<: *nodewave-base
 
   realtime:
-    <<: *nodewave-logging
+    <<: *nodewave-base
     environment:
       API_JWT_JWKS: ${JWT_JWKS:-{"keys":[]}}
 
   storage:
-    <<: *nodewave-logging
+    <<: *nodewave-base
     environment:
       JWT_JWKS: ${JWT_JWKS:-{"keys":[]}}
 
   db:
-    <<: *nodewave-logging
+    <<: *nodewave-base
 
   functions:
-    <<: *nodewave-logging
+    <<: *nodewave-base
     environment:
       SUPABASE_JWKS: ${JWT_JWKS:-{"keys":[]}}
