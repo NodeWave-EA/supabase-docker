@@ -38,6 +38,9 @@ services:
   db:
     <<: *nodewave-base
 
+  supavisor:
+    <<: *nodewave-base
+
   functions:
     <<: *nodewave-base
     environment:
