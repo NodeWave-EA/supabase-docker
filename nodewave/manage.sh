@@ -57,31 +57,31 @@ interactive_menu() {
     local choice
     read -r choice
     case "$choice" in
-    0 | q | Q | exit | quit) return 0 ;;
-    1 | bootstrap) cmd_bootstrap ;;
-    2 | use) cmd_use ;;
-    3 | profile) cmd_profile ;;
-    4 | env) cmd_env ;;
-    5 | apply-overrides) cmd_apply_overrides ;;
-    6 | rotate-keys) cmd_rotate_keys ;;
-    7 | start)
-      require_env
-      confirm_action "Start Supabase containers?" "n" && sh run.sh start || echo "Cancelled."
-      ;;
-    8 | stop)
-      require_env
-      confirm_action "Stop Supabase containers?" "n" && sh run.sh stop || echo "Cancelled."
-      ;;
-    9 | restart)
-      require_env
-      confirm_action "Restart Supabase containers?" "n" && sh run.sh restart || echo "Cancelled."
-      ;;
-    10 | status) require_env && sh run.sh status ;;
-    11 | logs) cmd_logs ;;
-    12 | backup) cmd_backup ;;
-    13 | upgrade) cmd_upgrade ;;
-    14 | doctor) cmd_doctor ;;
-    *) warn "Invalid selection '${choice}'." ;;
+      0 | q | Q | exit | quit) return 0 ;;
+      1 | bootstrap) cmd_bootstrap ;;
+      2 | use) cmd_use ;;
+      3 | profile) cmd_profile ;;
+      4 | env) cmd_env ;;
+      5 | apply-overrides) cmd_apply_overrides ;;
+      6 | rotate-keys) cmd_rotate_keys ;;
+      7 | start)
+        require_env
+        confirm_action "Start Supabase containers?" "n" && sh run.sh start || echo "Cancelled."
+        ;;
+      8 | stop)
+        require_env
+        confirm_action "Stop Supabase containers?" "n" && sh run.sh stop || echo "Cancelled."
+        ;;
+      9 | restart)
+        require_env
+        confirm_action "Restart Supabase containers?" "n" && sh run.sh restart || echo "Cancelled."
+        ;;
+      10 | status) require_env && sh run.sh status ;;
+      11 | logs) cmd_logs ;;
+      12 | backup) cmd_backup ;;
+      13 | upgrade) cmd_upgrade ;;
+      14 | doctor) cmd_doctor ;;
+      *) warn "Invalid selection '${choice}'." ;;
     esac
   done
 }
@@ -129,8 +129,8 @@ EOF
 FILTERED_ARGS=()
 for arg in "$@"; do
   case "$arg" in
-  -y | --yes) AUTO_YES=true ;;
-  *) FILTERED_ARGS+=("$arg") ;;
+    -y | --yes) AUTO_YES=true ;;
+    *) FILTERED_ARGS+=("$arg") ;;
   esac
 done
 set -- "${FILTERED_ARGS[@]}"
@@ -149,68 +149,68 @@ CMD="$1"
 shift
 
 case "$CMD" in
-bootstrap | init) cmd_bootstrap "$@" ;;
-use | switch | switch-env) cmd_use "$@" ;;
-envs) cmd_use --list "$@" ;;
-env | keys | print-env) cmd_env "$@" ;;
-apply-overrides | sync-env | apply-env) cmd_apply_overrides "$@" ;;
-rotate-keys) cmd_rotate_keys "$@" ;;
-profile | profiles) cmd_profile "$@" ;;
-backup) cmd_backup "$@" ;;
-upgrade) cmd_upgrade "$@" ;;
-doctor) cmd_doctor "$@" ;;
-start | up)
-  require_env
-  confirm_action "Start Supabase containers?" "n" || die "Start cancelled. Pass --yes to skip confirmation."
-  sh run.sh start "$@"
-  ;;
-stop | down)
-  require_env
-  confirm_action "Stop Supabase containers?" "n" || die "Stop cancelled. Pass --yes to skip confirmation."
-  sh run.sh stop "$@"
-  ;;
-restart)
-  require_env
-  confirm_action "Restart Supabase containers?" "n" || die "Restart cancelled. Pass --yes to skip confirmation."
-  sh run.sh restart "$@"
-  ;;
-status | ps)
-  require_env
-  sh run.sh status "$@"
-  ;;
-logs) cmd_logs "$@" ;;
-pull)
-  require_env
-  confirm_action "Pull container images for active COMPOSE_FILE?" "n" || die "Pull cancelled. Pass --yes to skip confirmation."
-  sh run.sh pull "$@"
-  ;;
-reassign-owner)
-  require_env
-  confirm_action "Reassign public schema objects from supabase_admin to postgres?" "n" || die "Cancelled. Pass --yes to skip confirmation."
-  sh ./utils/reassign-owner.sh "$@"
-  ;;
-upgrade-pg17)
-  require_env
-  confirm_action "Run Postgres 15 -> 17 major version upgrade?" "n" || die "Cancelled. Pass --yes to skip confirmation."
-  sudo bash ./utils/upgrade-pg17.sh "$@"
-  ;;
-reset)
-  require_env
-  USE_SUDO=false
-  RESET_ARGS=()
-  for arg in "$@"; do
-    case "$arg" in
-    --sudo) USE_SUDO=true ;;
-    *) RESET_ARGS+=("$arg") ;;
-    esac
-  done
-  confirm_action "DESTRUCTIVE: Stop services and wipe all local volumes/data?" "n" || die "Reset cancelled. Pass --yes to skip confirmation."
-  if [ "$USE_SUDO" = true ]; then
-    sudo sh reset.sh "${RESET_ARGS[@]}"
-  else
-    sh reset.sh "${RESET_ARGS[@]}"
-  fi
-  ;;
--h | --help | help) usage ;;
-*) die "Unknown command '$CMD'. Run './nodewave/manage.sh --help' for usage." ;;
+  bootstrap | init) cmd_bootstrap "$@" ;;
+  use | switch | switch-env) cmd_use "$@" ;;
+  envs) cmd_use --list "$@" ;;
+  env | keys | print-env) cmd_env "$@" ;;
+  apply-overrides | sync-env | apply-env) cmd_apply_overrides "$@" ;;
+  rotate-keys) cmd_rotate_keys "$@" ;;
+  profile | profiles) cmd_profile "$@" ;;
+  backup) cmd_backup "$@" ;;
+  upgrade) cmd_upgrade "$@" ;;
+  doctor) cmd_doctor "$@" ;;
+  start | up)
+    require_env
+    confirm_action "Start Supabase containers?" "n" || die "Start cancelled. Pass --yes to skip confirmation."
+    sh run.sh start "$@"
+    ;;
+  stop | down)
+    require_env
+    confirm_action "Stop Supabase containers?" "n" || die "Stop cancelled. Pass --yes to skip confirmation."
+    sh run.sh stop "$@"
+    ;;
+  restart)
+    require_env
+    confirm_action "Restart Supabase containers?" "n" || die "Restart cancelled. Pass --yes to skip confirmation."
+    sh run.sh restart "$@"
+    ;;
+  status | ps)
+    require_env
+    sh run.sh status "$@"
+    ;;
+  logs) cmd_logs "$@" ;;
+  pull)
+    require_env
+    confirm_action "Pull container images for active COMPOSE_FILE?" "n" || die "Pull cancelled. Pass --yes to skip confirmation."
+    sh run.sh pull "$@"
+    ;;
+  reassign-owner)
+    require_env
+    confirm_action "Reassign public schema objects from supabase_admin to postgres?" "n" || die "Cancelled. Pass --yes to skip confirmation."
+    sh ./utils/reassign-owner.sh "$@"
+    ;;
+  upgrade-pg17)
+    require_env
+    confirm_action "Run Postgres 15 -> 17 major version upgrade?" "n" || die "Cancelled. Pass --yes to skip confirmation."
+    sudo bash ./utils/upgrade-pg17.sh "$@"
+    ;;
+  reset)
+    require_env
+    USE_SUDO=false
+    RESET_ARGS=()
+    for arg in "$@"; do
+      case "$arg" in
+        --sudo) USE_SUDO=true ;;
+        *) RESET_ARGS+=("$arg") ;;
+      esac
+    done
+    confirm_action "DESTRUCTIVE: Stop services and wipe all local volumes/data?" "n" || die "Reset cancelled. Pass --yes to skip confirmation."
+    if [ "$USE_SUDO" = true ]; then
+      sudo sh reset.sh "${RESET_ARGS[@]}"
+    else
+      sh reset.sh "${RESET_ARGS[@]}"
+    fi
+    ;;
+  -h | --help | help) usage ;;
+  *) die "Unknown command '$CMD'. Run './nodewave/manage.sh --help' for usage." ;;
 esac
