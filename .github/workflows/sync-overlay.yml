@@ -7,6 +7,8 @@ on:
     paths:
       - ".nodewave-overlays"
       - ".github/workflows/sync-overlay.yml"
+      - ".github/workflows/update-release-tag.yml"
+      - ".env.nodewave.example"
       - "nodewave/**"
       - "*nodewave*"
       - "**/*nodewave*"
@@ -121,6 +123,7 @@ jobs:
           PY
 
       - name: Open or update Pull Request
+        id: cpr
         uses: peter-evans/create-pull-request@v7
         with:
           base: ${{ matrix.branch }}
@@ -132,3 +135,31 @@ jobs:
             Automated backport of Nodewave overlay changes from `main` (`${{ github.sha }}`) into **`${{ matrix.branch }}`** using `.nodewave-overlays` as the source of truth.
 
             > Upstream Supabase files (`docker-compose.yml`, `volumes/`, `.upstream-version`) are untouched.
+
+      - name: Auto-merge Pull Request and update version tag
+        if: steps.cpr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUM: ${{ steps.cpr.outputs.pull-request-number }}
+          BRANCH: ${{ matrix.branch }}
+        run: |
+          set -euo pipefail
+          # Enable auto-merge if required status checks exist, otherwise merge immediately
+          gh pr merge "$PR_NUM" --auto --squash --delete-branch || \
+            gh pr merge "$PR_NUM" --squash --delete-branch
+
+          # If the PR merged immediately, re-tag and update the GitHub Release in the same job
+          STATE=$(gh pr view "$PR_NUM" --json state -q .state)
+          if [ "$STATE" = "MERGED" ]; then
+            VERSION="${BRANCH#release/}"
+            git fetch origin "$BRANCH"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git tag -fa "$VERSION" "origin/${BRANCH}" -m "Nodewave Supabase Docker ${VERSION} (overlay synced)"
+            git push -f origin "refs/tags/${VERSION}"
+
+            if gh release view "$VERSION" >/dev/null 2>&1; then
+              gh release edit "$VERSION" --target "$BRANCH"
+            fi
+          fi

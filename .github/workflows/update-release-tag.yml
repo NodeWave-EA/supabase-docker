@@ -1,0 +1,39 @@
+name: Update Release Tag on Backport Merge
+
+on:
+  pull_request:
+    types: [closed]
+    branches:
+      - "release/v*"
+
+permissions:
+  contents: write
+
+jobs:
+  retag:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout merged release branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 0
+
+      - name: Move version tag to updated release branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BRANCH="${{ github.event.pull_request.base.ref }}"
+          VERSION="${BRANCH#release/}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -fa "$VERSION" -m "Nodewave Supabase Docker ${VERSION} (overlay synced)"
+          git push -f origin "refs/tags/${VERSION}"
+
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release edit "$VERSION" --target "$BRANCH"
+          fi
