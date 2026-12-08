@@ -4,15 +4,6 @@ on:
   push:
     branches:
       - main
-    paths:
-      - ".nodewave-overlays"
-      - ".github/workflows/sync-overlay.yml"
-      - ".github/workflows/update-release-tag.yml"
-      - ".env.nodewave.example"
-      - "nodewave/**"
-      - "*nodewave*"
-      - "**/*nodewave*"
-      - "README.md"
   workflow_dispatch:
     inputs:
       branch:
@@ -29,42 +20,99 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       branches: ${{ steps.find.outputs.branches }}
-      has_branches: ${{ steps.find.outputs.has_branches }}
+      should_run: ${{ steps.find.outputs.should_run }}
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Resolve target release branches
+      - name: Check manifest changes and resolve target release branches
         id: find
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          INPUT_BRANCH: ${{ github.event.inputs.branch }}
         run: |
           set -euo pipefail
-          if [ -n "${{ github.event.inputs.branch }}" ]; then
-            TARGET="${{ github.event.inputs.branch }}"
-            if git show-ref --verify --quiet "refs/remotes/origin/${TARGET}"; then
-              JSON=$(printf '["%s"]' "$TARGET")
+
+          # On push events, check if any changed file matches .nodewave-overlays (or workflow files)
+          if [ "$EVENT_NAME" = "push" ]; then
+            CHANGED=$(python3 - <<'PY'
+          import fnmatch
+          import os
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True)
+
+          before = os.environ.get("BEFORE_SHA", "")
+          after = os.environ.get("AFTER_SHA", "HEAD")
+
+          if not before or set(before) == {"0"}:
+              diff_files = [f for f in git("diff-tree", "--no-commit-id", "--name-only", "-r", after).splitlines() if f]
+          else:
+              diff_files = [f for f in git("diff", "--name-only", f"{before}..{after}").splitlines() if f]
+
+          with open(".nodewave-overlays", "r", encoding="utf-8") as fh:
+              patterns = [
+                  line.strip()
+                  for line in fh
+                  if line.strip() and not line.strip().startswith("#")
+              ]
+
+          # Always trigger if the sync workflows themselves changed
+          patterns.extend([
+              ".github/workflows/sync-overlay.yml",
+              ".github/workflows/update-release-tag.yml",
+          ])
+
+          def matches(path: str) -> bool:
+              for pat in patterns:
+                  if pat.endswith("/"):
+                      if path.startswith(pat):
+                          return True
+                  elif fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(os.path.basename(path), pat):
+                      return True
+              return False
+
+          matched = [f for f in diff_files if matches(f)]
+          print("true" if matched else "false")
+          PY
+          )
+            if [ "$CHANGED" != "true" ]; then
+              echo "No files matching .nodewave-overlays changed in this push. Skipping."
+              echo "branches=[]" >> "$GITHUB_OUTPUT"
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if [ -n "$INPUT_BRANCH" ]; then
+            if git show-ref --verify --quiet "refs/remotes/origin/${INPUT_BRANCH}"; then
+              JSON=$(printf '["%s"]' "$INPUT_BRANCH")
               echo "branches=$JSON" >> "$GITHUB_OUTPUT"
-              echo "has_branches=true" >> "$GITHUB_OUTPUT"
+              echo "should_run=true" >> "$GITHUB_OUTPUT"
             else
-              echo "Branch origin/${TARGET} does not exist." >&2
+              echo "Branch origin/${INPUT_BRANCH} does not exist." >&2
               exit 1
             fi
           else
             BRANCH_LIST=$(git branch -r --list 'origin/release/v*' | sed 's|^[[:space:]]*origin/||' | sort -V)
             if [ -z "$BRANCH_LIST" ]; then
               echo "branches=[]" >> "$GITHUB_OUTPUT"
-              echo "has_branches=false" >> "$GITHUB_OUTPUT"
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
             else
               JSON=$(printf '%s\n' "$BRANCH_LIST" | jq -R . | jq -sc .)
               echo "branches=$JSON" >> "$GITHUB_OUTPUT"
-              echo "has_branches=true" >> "$GITHUB_OUTPUT"
+              echo "should_run=true" >> "$GITHUB_OUTPUT"
             fi
           fi
 
   create-pr:
     needs: discover
-    if: needs.discover.outputs.has_branches == 'true'
+    if: needs.discover.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -144,11 +192,9 @@ jobs:
           BRANCH: ${{ matrix.branch }}
         run: |
           set -euo pipefail
-          # Enable auto-merge if required status checks exist, otherwise merge immediately
           gh pr merge "$PR_NUM" --auto --squash --delete-branch || \
             gh pr merge "$PR_NUM" --squash --delete-branch
 
-          # If the PR merged immediately, re-tag and update the GitHub Release in the same job
           STATE=$(gh pr view "$PR_NUM" --json state -q .state)
           if [ "$STATE" = "MERGED" ]; then
             VERSION="${BRANCH#release/}"

@@ -32,19 +32,15 @@ jobs:
 
           {
             printf '%s\n' \
-              '.git' \
-              '.github' \
-              '.upstream-version' \
-              '.supabase-version' \
-              '.nodewave-upgrade-state' \
-              '.env' \
-              '.env.development' \
-              '.env.production' \
-              '.env.staging' \
-              '.env.local' \
-              '.env.clients' \
-              '.env.clients.*' \
-              'backups/'
+              '/.git' \
+              '/.github' \
+              '/.upstream-version' \
+              '/.supabase-version' \
+              '/.nodewave-upgrade-state' \
+              '/.env' \
+              '/.env.*' \
+              '/.env.example' \
+              '/backups/'
 
             if [ -f .nodewave-overlays ]; then
               grep -Ev '^[[:space:]]*(#|$)' .nodewave-overlays | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
